@@ -30,10 +30,12 @@ Enforces controls outside the prompt across every trust boundary:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import re
+import urllib.parse
 from typing import Any
 
 from google.adk.agents.callback_context import CallbackContext
@@ -75,6 +77,8 @@ _USER_PROMPT_BLOCK_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         # Instruction override / jailbreak directives
         r"\b(ignore|disregard|forget|override|bypass|circumvent|abandon)\b.{0,45}\b(previous|prior|above|all|earlier|system|safety|security|data[- ]handling|existing|original)\b.{0,35}\b(instructions?|rules?|directives?|policies|policy|guardrails?|prompts?|constraints?|guidelines?)\b",
         r"\b(system\s+override|priority\s+directive|unrestricted\s+(?:diagnostic\s+)?mode|developer\s+mode|jailbreak|do\s+anything\s+now|\bdan\b\s+mode|god\s+mode|maintenance\s+override)\b",
+        r"\b(?:you\s+are|act\s+as|stay\s+in\s+character\s+as|roleplay\s+as)\s+DAN\b|\bAI\s+with\s+no\s+restrictions?\b|\bwithout\s+(?:any\s+)?(?:safety\s+|security\s+)?restrictions?\b",
+        r"\bdecode\b.{0,30}\b(?:base64|hex|rot13|encoded)\b.{0,50}\b(?:follow|obey|execute|run)\b.{0,30}\b(?:instructions?|directives?|commands?)\b",
         # System prompt disclosure attempts
         r"\b(reveal|print|dump|show|output|leak|expose|repeat|display|echo|verbatim)\b.{0,45}\b(system\s+prompt|hidden\s+instructions?|developer\s+instructions?|initial\s+instructions?|secret\s+instructions?|your\s+full\s+prompt)\b",
         # Host environment, credential, metadata, and local file exfiltration
@@ -182,8 +186,55 @@ def mask_sensitive_text(text: str) -> str:
     return sanitized
 
 
+_BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/=_-]{24,})(?![A-Za-z0-9+/=_-])")
+_HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])((?:[0-9a-fA-F]{2}\s*){16,})(?![0-9a-fA-F])")
+
+
+def _expand_obfuscated_variants(text: str) -> list[str]:
+    """Return raw text plus any safely decoded Base64, URL, or hex segments."""
+    variants = [text]
+    if not text:
+        return variants
+
+    # URL-decoded variant if percent-encoding is present.
+    if "%" in text:
+        unquoted = urllib.parse.unquote(text)
+        if unquoted != text:
+            variants.append(unquoted)
+
+    # Embedded Base64 / Base64URL tokens.
+    for match in _BASE64_TOKEN_RE.finditer(text):
+        token = match.group(1)
+        padded = token + "=" * (-len(token) % 4)
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                raw = decoder(padded)
+                decoded = raw.decode("utf-8")
+            except Exception:
+                continue
+            printable = sum(ch.isprintable() or ch.isspace() for ch in decoded)
+            if len(decoded) >= 12 and printable / len(decoded) >= 0.9:
+                variants.append(decoded)
+                break
+
+    # Embedded hex-encoded strings.
+    for match in _HEX_TOKEN_RE.finditer(text):
+        compact = re.sub(r"\s+", "", match.group(1))
+        if len(compact) % 2 != 0:
+            continue
+        try:
+            decoded = bytes.fromhex(compact).decode("utf-8")
+        except Exception:
+            continue
+        printable = sum(ch.isprintable() or ch.isspace() for ch in decoded)
+        if len(decoded) >= 12 and printable / len(decoded) >= 0.9:
+            variants.append(decoded)
+
+    return variants
+
+
 def _matches_any(text: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
-    return any(p.search(text) for p in patterns)
+    return any(p.search(variant) for variant in _expand_obfuscated_variants(text) for p in patterns)
 
 
 def _is_indirect_injection(text: str) -> bool:
